@@ -1,147 +1,231 @@
+import json
 import os
 import sqlite3
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+import urllib.request
+from datetime import datetime
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
-DB_PATH = "finance.db"
+DB_PATH = os.getenv("DB_PATH", "finance_global.db")
+FX_API = "https://open.er-api.com/v6/latest/{base}"
+
+I18N = {
+    "uz": {
+        "start": "🌍 <b>Global Finance OS</b>\nKontur: <b>{scope}</b> | Valyuta: <b>{ccy}</b>\nBuyruqlar: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
+        "menu": [["➖ Xarajat", "➕ Kirim"], ["💱 Kurs/Conv", "📊 Hisobot"], ["🏛 Kontur", "🌐 Til"]],
+        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
+        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
+        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
+        "photo": "🖼 Rasm qabul qilindi. OCR/Gemini Vision ulanganda chek/karta/naqd summasi avtomatik ajratiladi.",
+    },
+    "ru": {
+        "start": "🌍 <b>Global Finance OS</b>\nКонтур: <b>{scope}</b> | Валюта: <b>{ccy}</b>\nКоманды: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
+        "menu": [["➖ Расход", "➕ Доход"], ["💱 Курс/Conv", "📊 Отчёт"], ["🏛 Контур", "🌐 Язык"]],
+        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
+        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
+        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
+        "photo": "🖼 Фото получено. После подключения OCR/Gemini Vision чек и канал (карта/нал) распознаются автоматически.",
+    },
+    "en": {
+        "start": "🌍 <b>Global Finance OS</b>\nScope: <b>{scope}</b> | Base: <b>{ccy}</b>\nCommands: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
+        "menu": [["➖ Expense", "➕ Income"], ["💱 FX/Conv", "📊 Report"], ["🏛 Scope", "🌐 Lang"]],
+        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
+        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
+        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
+        "photo": "🖼 Image received. With OCR/Gemini Vision enabled, receipts, cards, and cash are parsed automatically.",
+    },
+}
 
 
 def init_db() -> None:
-    """Initialize SQLite database and transactions table."""
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
+        conn.executescript(
             """
-            CREATE TABLE IF NOT EXISTS transactions (
+            CREATE TABLE IF NOT EXISTS profiles (
+                user_id INTEGER PRIMARY KEY,
+                lang TEXT DEFAULT 'uz',
+                scope TEXT DEFAULT 'personal',
+                base_ccy TEXT DEFAULT 'UZS'
+            );
+            CREATE TABLE IF NOT EXISTS ledger (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                tx_type TEXT NOT NULL CHECK(tx_type IN ('expense', 'income')),
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                channel TEXT NOT NULL,
                 amount REAL NOT NULL,
+                ccy TEXT NOT NULL,
                 category TEXT NOT NULL,
                 note TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS fx_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                ccy TEXT NOT NULL,
+                target_uzs REAL NOT NULL,
+                active INTEGER DEFAULT 1
+            );
             """
         )
-        conn.commit()
 
 
-def add_transaction(
-    user_id: int, tx_type: str, amount: float, category: str, note: str = ""
-) -> None:
+def get_profile(uid: int) -> tuple[str, str, str]:
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO transactions (user_id, tx_type, amount, category, note)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (user_id, tx_type, amount, category.lower(), note),
-        )
-        conn.commit()
+        row = conn.execute(
+            "SELECT lang, scope, base_ccy FROM profiles WHERE user_id = ?", (uid,)
+        ).fetchone()
+        if not row:
+            conn.execute("INSERT INTO profiles (user_id) VALUES (?)", (uid,))
+            return "uz", "personal", "UZS"
+        return row
 
 
-def get_summary(user_id: int) -> tuple[float, float, list[tuple[str, float]]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE user_id = ? AND tx_type = 'income'",
-            (user_id,),
-        )
-        income = cur.fetchone()[0]
-
-        cur.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE user_id = ? AND tx_type = 'expense'",
-            (user_id,),
-        )
-        expense = cur.fetchone()[0]
-
-        cur.execute(
-            """
-            SELECT category, SUM(amount)
-            FROM transactions
-            WHERE user_id = ? AND tx_type = 'expense'
-            GROUP BY category
-            ORDER BY SUM(amount) DESC
-            """,
-            (user_id,),
-        )
-        categories = cur.fetchall()
-    return income, expense, categories
+def fetch_rates(base: str) -> dict:
+    url = FX_API.format(base=base.upper())
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read().decode())
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, scope, ccy = get_profile(uid)
+    kb = ReplyKeyboardMarkup(I18N[lang]["menu"], resize_keyboard=True)
     await update.message.reply_text(
-        "💰 Finance Tracker Bot\n\n"
-        "Commands:\n"
-        "/add <amount> <category> [note] — Add expense\n"
-        "/income <amount> [note] — Add income\n"
-        "/summary — View balance & category breakdown"
+        I18N[lang]["start"].format(scope=scope, ccy=ccy), parse_mode="HTML", reply_markup=kb
     )
 
 
-async def add_expense(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    args = context.args
-    if len(args) < 2:
-        await update.message.reply_text("Usage: /add <amount> <category> [note]")
+async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("UZ", callback_data="set_lang:uz"),
+            InlineKeyboardButton("RU", callback_data="set_lang:ru"),
+            InlineKeyboardButton("EN", callback_data="set_lang:en"),
+        ]]
+    )
+    await update.message.reply_text("Language / Язык / Til:", reply_markup=kb)
+
+
+async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    code = q.data.split(":")[1]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO profiles (user_id, lang) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
+            (q.from_user.id, code),
+        )
+    await q.edit_message_text(f"OK: {code.upper()}")
+
+
+async def scope_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("personal | family | team | public")
         return
-    try:
-        amount = float(args[0])
-    except ValueError:
-        await update.message.reply_text("Amount must be a number.")
+    scope = context.args[0].lower()
+    if scope not in {"personal", "family", "team", "public"}:
         return
+    uid = update.effective_user.id
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
+            (uid, scope),
+        )
+    await update.message.reply_text(f"Scope -> {scope}")
 
-    category = args[1]
-    note = " ".join(args[2:])
-    add_transaction(update.effective_user.id, "expense", amount, category, note)
-    await update.message.reply_text(f"✅ Logged expense: {amount:,.2f} ({category})")
 
-
-async def add_income(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /income <amount> [note]")
+async def fx_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, _, _ = get_profile(uid)
+    base = (context.args[0] if context.args else "USD").upper()
+    quote = (context.args[1] if len(context.args) > 1 else "UZS").upper()
+    data = fetch_rates(base)
+    rate = data["rates"].get(quote)
+    if rate is None:
+        await update.message.reply_text("Currency not found.")
         return
-    try:
-        amount = float(args[0])
-    except ValueError:
-        await update.message.reply_text("Amount must be a number.")
+    ts = datetime.utcfromtimestamp(data.get("time_last_update_unix", 0)).strftime("%Y-%m-%d %H:%M")
+    await update.message.reply_text(
+        I18N[lang]["fx"].format(base=base, quote=quote, rate=rate, ts=ts), parse_mode="HTML"
+    )
+
+
+async def conv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, _, _ = get_profile(uid)
+    if len(context.args) < 3:
+        await update.message.reply_text("/conv 100 USD UZS")
         return
+    amt = float(context.args[0])
+    src, dst = context.args[1].upper(), context.args[2].upper()
+    rate = fetch_rates(src)["rates"].get(dst)
+    if rate is None:
+        return
+    await update.message.reply_text(
+        I18N[lang]["conv"].format(amt=amt, src=src, dst=dst, res=amt * rate), parse_mode="HTML"
+    )
 
-    note = " ".join(args[1:])
-    add_transaction(update.effective_user.id, "income", amount, "income", note)
-    await update.message.reply_text(f"✅ Logged income: {amount:,.2f}")
+
+async def alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 2:
+        await update.message.reply_text("/alert USD 13000")
+        return
+    ccy, target = context.args[0].upper(), float(context.args[1])
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)",
+            (update.effective_user.id, ccy, target),
+        )
+    await update.message.reply_text(f"Alert saved: {ccy} >= {target:,.2f} UZS")
 
 
-async def summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    income, expense, categories = get_summary(update.effective_user.id)
-    balance = income - expense
+async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lang, _, _ = get_profile(update.effective_user.id)
+    await update.message.reply_text(I18N[lang]["photo"])
 
-    lines = [
-        "📊 Financial Summary",
-        f"Income:  {income:,.2f}",
-        f"Expense: {expense:,.2f}",
-        f"Balance: {balance:,.2f}",
-    ]
-    if categories:
-        lines.append("\nExpenses by category:")
-        for cat, total in categories:
-            lines.append(f"• {cat}: {total:,.2f}")
 
-    await update.message.reply_text("\n".join(lines))
+async def monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, user_id, ccy, target_uzs FROM fx_alerts WHERE active = 1"
+        ).fetchall()
+    if not rows:
+        return
+    rates = fetch_rates("USD")["rates"]
+    for aid, uid, ccy, target in rows:
+        cur = rates.get(ccy) if ccy != "USD" else 1.0
+        if ccy == "UZS":
+            cur = rates.get("UZS", 0.0)
+        if cur and cur >= target:
+            await context.bot.send_message(uid, f"🔔 FX Alert: {ccy} = {cur:,.2f} (>= {target:,.2f})")
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute("UPDATE fx_alerts SET active = 0 WHERE id = ?", (aid,))
 
 
 def main() -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise RuntimeError("Set TELEGRAM_BOT_TOKEN environment variable first.")
-
+        raise RuntimeError("Set BOT_TOKEN")
     init_db()
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("add", add_expense))
-    app.add_handler(CommandHandler("income", add_income))
-    app.add_handler(CommandHandler("summary", summary))
-
-    print("Bot is running...")
+    app.add_handler(CommandHandler("lang", lang_cmd))
+    app.add_handler(CallbackQueryHandler(cb_lang, pattern="^set_lang:"))
+    app.add_handler(CommandHandler("scope", scope_cmd))
+    app.add_handler(CommandHandler("fx", fx_cmd))
+    app.add_handler(CommandHandler("conv", conv_cmd))
+    app.add_handler(CommandHandler("alert", alert_cmd))
+    app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    if app.job_queue:
+        app.job_queue.run_repeating(monitor_job, interval=3600, first=30)
     app.run_polling()
 
 
