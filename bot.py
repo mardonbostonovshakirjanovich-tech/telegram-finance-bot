@@ -1,12 +1,14 @@
 import csv
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.error import NetworkError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -15,6 +17,12 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
 DB_PATH = os.getenv("DB_PATH", "finance_global.db")
 FX_API = "https://open.er-api.com/v6/latest/{base}"
@@ -28,7 +36,7 @@ TEXTS = {
             "• <code>/income 1500000 cash maosh</code>\n"
             "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
             "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
-            "• <code>/debt + 500000 Ali</code> | <code>/goal Uy 200000000</code>"
+            "• <code>/debt Ali 500000</code> | <code>/goal Uy 200000000</code>"
         ),
         "btn_exp": "➖ Xarajat",
         "btn_inc": "➕ Kirim",
@@ -48,7 +56,7 @@ TEXTS = {
         "no_data": "Ma’lumot yo‘q.",
         "undo_ok": "↩️ Oxirgi yozuv o‘chirildi.",
         "undo_no": "O‘chirishga yozuv yo‘q.",
-        "photo": "🖼 Rasm qabul qilindi. Agar matn/summa ko‘rinsa, pastdagi <b>➖ Xarajat</b> yoki <b>➕ Kirim</b> orqali tasdiqlang.",
+        "photo": "🖼 Rasm qabul qilindi. Summani kiritish uchun <b>➖ Xarajat</b> yoki <b>➕ Kirim</b> tugmasini bosing.",
         "bad": "Format tushunarsiz. Namuna bo‘yicha yuboring.",
         "scope_pick": "Konturni tanlang:",
         "lang_pick": "Tilni tanlang:",
@@ -61,7 +69,7 @@ TEXTS = {
             "• <code>/income 1500000 cash зарплата</code>\n"
             "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
             "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
-            "• <code>/debt + 500000 Али</code> | <code>/goal Дом 200000000</code>"
+            "• <code>/debt Али 500000</code> | <code>/goal Дом 200000000</code>"
         ),
         "btn_exp": "➖ Расход",
         "btn_inc": "➕ Доход",
@@ -94,7 +102,7 @@ TEXTS = {
             "• <code>/income 1500000 cash salary</code>\n"
             "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
             "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
-            "• <code>/debt + 500000 Ali</code> | <code>/goal House 200000000</code>"
+            "• <code>/debt Ali 500000</code> | <code>/goal House 200000000</code>"
         ),
         "btn_exp": "➖ Expense",
         "btn_inc": "➕ Income",
@@ -120,6 +128,17 @@ TEXTS = {
         "lang_pick": "Choose language:",
     },
 }
+
+ALL_EXP = {v["btn_exp"] for v in TEXTS.values()}
+ALL_INC = {v["btn_inc"] for v in TEXTS.values()}
+ALL_REP = {v["btn_rep"] for v in TEXTS.values()}
+ALL_CHART = {v["btn_chart"] for v in TEXTS.values()}
+ALL_FX = {v["btn_fx"] for v in TEXTS.values()}
+ALL_CSV = {v["btn_csv"] for v in TEXTS.values()}
+ALL_SCOPE = {v["btn_scope"] for v in TEXTS.values()}
+ALL_LANG = {v["btn_lang"] for v in TEXTS.values()}
+ALL_UNDO = {v["btn_undo"] for v in TEXTS.values()}
+ALL_DEBT = {v["btn_debt"] for v in TEXTS.values()}
 
 
 def init_db() -> None:
@@ -177,7 +196,8 @@ def get_profile(uid: int) -> tuple[str, str, str]:
         if not row:
             conn.execute("INSERT INTO profiles (user_id) VALUES (?)", (uid,))
             return "uz", "personal", "UZS"
-        return row[0] if row[0] in TEXTS else "uz", row[1], row[2]
+        lang = row[0] if row[0] in TEXTS else "uz"
+        return lang, row[1] or "personal", row[2] or "UZS"
 
 
 def keyboard_for(lang: str) -> ReplyKeyboardMarkup:
@@ -201,10 +221,11 @@ def fetch_rates(base: str) -> dict:
 
 
 def save_tx(uid: int, scope: str, kind: str, amt: float, cat: str, channel: str, note: str, ccy: str) -> None:
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO ledger (user_id, scope, kind, channel, amount, ccy, category, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (uid, scope, kind, channel, amt, ccy, cat.lower(), note),
+            "INSERT INTO ledger (user_id, scope, kind, channel, amount, ccy, category, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, scope, kind, channel, amt, ccy, cat.lower(), note, now_str),
         )
 
 
@@ -241,7 +262,7 @@ async def scope_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
                 (uid, sc),
             )
-        await update.message.reply_text(f"Scope -> {sc}")
+        await update.message.reply_text(f"Scope -> {sc}", reply_markup=keyboard_for(lang))
         return
     kb = InlineKeyboardMarkup(
         [[
@@ -273,12 +294,18 @@ async def cb_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 parse_mode="HTML",
                 reply_markup=keyboard_for(lang),
             )
-        elif kind == "scope":
+        elif kind == "scope" and val in {"personal", "family", "team", "public"}:
             conn.execute(
                 "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
                 (uid, val),
             )
+            lang, _, _ = get_profile(uid)
             await q.edit_message_text(f"Scope -> {val}")
+            await context.bot.send_message(
+                q.message.chat_id,
+                f"Scope: {val}",
+                reply_markup=keyboard_for(lang),
+            )
 
 
 async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -288,7 +315,11 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 2:
         await update.message.reply_text(TEXTS[lang]["ask_exp"], parse_mode="HTML")
         return
-    amt = float(args[0])
+    try:
+        amt = float(args[0].replace(",", "."))
+    except ValueError:
+        await update.message.reply_text(TEXTS[lang]["bad"])
+        return
     cat = args[1]
     ch = args[2].lower() if len(args) > 2 and args[2].lower() in {"card", "cash"} else "card"
     note = " ".join(args[3:] if ch in args[2:3] else args[2:])
@@ -306,7 +337,11 @@ async def income_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not args:
         await update.message.reply_text(TEXTS[lang]["ask_inc"], parse_mode="HTML")
         return
-    amt = float(args[0])
+    try:
+        amt = float(args[0].replace(",", "."))
+    except ValueError:
+        await update.message.reply_text(TEXTS[lang]["bad"])
+        return
     ch = args[1].lower() if len(args) > 1 and args[1].lower() in {"card", "cash"} else "card"
     note = " ".join(args[2:] if ch in args[1:2] else args[1:])
     save_tx(uid, scope, "income", amt, "income", ch, note, ccy)
@@ -320,6 +355,9 @@ async def fx_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     base = (context.args[0] if context.args else "USD").upper()
     quote = (context.args[1] if len(context.args) > 1 else "UZS").upper()
     rate = fetch_rates(base)["rates"].get(quote)
+    if rate is None:
+        await update.message.reply_text("Rate not found.")
+        return
     await update.message.reply_text(f"1 {base} = <b>{rate:,.4f}</b> {quote}", parse_mode="HTML")
 
 
@@ -328,29 +366,39 @@ async def conv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 3:
         await update.message.reply_text("/conv 200 USD UZS")
         return
-    amt = float(args[0])
+    try:
+        amt = float(args[0].replace(",", "."))
+    except ValueError:
+        await update.message.reply_text("/conv 200 USD UZS")
+        return
     src, dst = args[1].upper(), args[2].upper()
     rate = fetch_rates(src)["rates"].get(dst)
-    await update.message.reply_text(f"🔄 {amt:,.2f} {src} = <b>{amt*rate:,.2f}</b> {dst}", parse_mode="HTML")
+    if rate is None:
+        await update.message.reply_text("Rate not found.")
+        return
+    await update.message.reply_text(f"🔄 {amt:,.2f} {src} = <b>{amt * rate:,.2f}</b> {dst}", parse_mode="HTML")
 
 
 async def alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if len(context.args) < 2:
+    if not context.args or len(context.args) < 2:
         await update.message.reply_text("/alert USD 13000")
         return
-    ccy, target = context.args[0].upper(), float(context.args[1])
+    ccy, target = context.args[0].upper(), float(context.args[1].replace(",", "."))
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)", (update.effective_user.id, ccy, target))
+        conn.execute(
+            "INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)",
+            (update.effective_user.id, ccy, target),
+        )
     await update.message.reply_text(f"Alert: {ccy} >= {target:,.2f} UZS")
 
 
 async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     _, scope, _ = get_profile(uid)
-    if len(context.args) < 2:
+    if not context.args or len(context.args) < 2:
         await update.message.reply_text("/limit food 1500000")
         return
-    cat, lim = context.args[0].lower(), float(context.args[1])
+    cat, lim = context.args[0].lower(), float(context.args[1].replace(",", "."))
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO budgets (user_id, scope, category, monthly_limit) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, scope, category) DO UPDATE SET monthly_limit=excluded.monthly_limit",
@@ -361,11 +409,11 @@ async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def debt_goal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
-    kind = "debt" if update.message.text.startswith("/debt") else "goal"
-    if len(context.args) < 2:
+    kind = "debt" if (update.message.text or "").startswith("/debt") else "goal"
+    if not context.args or len(context.args) < 2:
         await update.message.reply_text("/debt Ali 500000 yoki /goal Uy 200000000")
         return
-    title, amt = context.args[0], float(context.args[1])
+    title, amt = context.args[0], float(context.args[1].replace(",", "."))
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("INSERT INTO items (user_id, kind, title, amount) VALUES (?, ?, ?, ?)", (uid, kind, title, amt))
     await update.message.reply_text(f"Saved {kind}: {title} = {amt:,.2f}")
@@ -373,15 +421,24 @@ async def debt_goal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def send_report(update: Update, uid: int) -> None:
     lang, scope, _ = get_profile(uid)
-    since = (datetime.utcnow() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as conn:
-        inc = conn.execute("SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='income' AND created_at>=?", (uid, scope, since)).fetchone()[0]
-        exp = conn.execute("SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=?", (uid, scope, since)).fetchone()[0]
-        cats = conn.execute("SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=? GROUP BY category ORDER BY SUM(amount) DESC", (uid, scope, since)).fetchall()
+        inc = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='income' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
+        exp = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
+        cats = conn.execute(
+            "SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=? GROUP BY category ORDER BY SUM(amount) DESC",
+            (uid, scope, since),
+        ).fetchall()
     msg = TEXTS[lang]["rep"].format(scope=scope, inc=inc, exp=exp, bal=inc - exp)
     if cats:
         msg += "\n" + "\n".join(f"• {c}: <b>{v:,.2f}</b>" for c, v in cats)
-    await update.message.reply_text(msg, parse_mode="HTML")
+    await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard_for(lang))
 
 
 async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -394,30 +451,42 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     t = TEXTS[lang]
     txt = (update.message.text or "").strip()
 
-    if txt == t["btn_lang"]:
-        await lang_cmd(update, context); return
-    if txt == t["btn_scope"]:
-        await scope_cmd(update, context); return
-    if txt == t["btn_rep"]:
-        await send_report(update, uid); return
-    if txt == t["btn_fx"]:
-        await update.message.reply_text(t["ask_conv"], parse_mode="HTML"); context.user_data["mode"] = "conv"; return
-    if txt == t["btn_exp"]:
-        await update.message.reply_text(t["ask_exp"], parse_mode="HTML"); context.user_data["mode"] = "exp"; return
-    if txt == t["btn_inc"]:
-        await update.message.reply_text(t["ask_inc"], parse_mode="HTML"); context.user_data["mode"] = "inc"; return
-    if txt == t["btn_undo"]:
+    if txt in ALL_LANG:
+        await lang_cmd(update, context)
+        return
+    if txt in ALL_SCOPE:
+        await scope_cmd(update, context)
+        return
+    if txt in ALL_REP:
+        await send_report(update, uid)
+        return
+    if txt in ALL_FX:
+        await update.message.reply_text(t["ask_conv"], parse_mode="HTML", reply_markup=keyboard_for(lang))
+        context.user_data["mode"] = "conv"
+        return
+    if txt in ALL_EXP:
+        await update.message.reply_text(t["ask_exp"], parse_mode="HTML", reply_markup=keyboard_for(lang))
+        context.user_data["mode"] = "exp"
+        return
+    if txt in ALL_INC:
+        await update.message.reply_text(t["ask_inc"], parse_mode="HTML", reply_markup=keyboard_for(lang))
+        context.user_data["mode"] = "inc"
+        return
+    if txt in ALL_UNDO:
         with sqlite3.connect(DB_PATH) as conn:
             row = conn.execute("SELECT id FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
             if row:
                 conn.execute("DELETE FROM ledger WHERE id=?", (row[0],))
-                await update.message.reply_text(t["undo_ok"])
+                await update.message.reply_text(t["undo_ok"], reply_markup=keyboard_for(lang))
             else:
-                await update.message.reply_text(t["undo_no"])
+                await update.message.reply_text(t["undo_no"], reply_markup=keyboard_for(lang))
         return
-    if txt == t["btn_csv"]:
+    if txt in ALL_CSV:
         with sqlite3.connect(DB_PATH) as conn:
-            rows = conn.execute("SELECT id,scope,kind,channel,amount,ccy,category,note,created_at FROM ledger WHERE user_id=? ORDER BY id DESC", (uid,)).fetchall()
+            rows = conn.execute(
+                "SELECT id,scope,kind,channel,amount,ccy,category,note,created_at FROM ledger WHERE user_id=? ORDER BY id DESC",
+                (uid,),
+            ).fetchall()
         sio = io.StringIO()
         w = csv.writer(sio)
         w.writerow(["id", "scope", "kind", "channel", "amount", "ccy", "category", "note", "created_at"])
@@ -426,26 +495,35 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         bio.name = "finance_os.csv"
         await update.message.reply_document(bio)
         return
-    if txt == t["btn_debt"]:
+    if txt in ALL_DEBT:
         with sqlite3.connect(DB_PATH) as conn:
             rows = conn.execute("SELECT kind, title, amount FROM items WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
-        await update.message.reply_text("\n".join(f"• [{k}] {title}: {amt:,.2f}" for k, title, amt in rows) or t["no_data"])
+        await update.message.reply_text(
+            "\n".join(f"• [{k}] {title}: {amt:,.2f}" for k, title, amt in rows) or t["no_data"],
+            reply_markup=keyboard_for(lang),
+        )
         return
-    if txt == t["btn_chart"]:
+    if txt in ALL_CHART:
         try:
             import matplotlib.pyplot as plt
         except ImportError:
-            await update.message.reply_text("pip install matplotlib"); return
+            await update.message.reply_text("pip install matplotlib")
+            return
         with sqlite3.connect(DB_PATH) as conn:
-            cats = conn.execute("SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' GROUP BY category", (uid, scope)).fetchall()
+            cats = conn.execute(
+                "SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' GROUP BY category",
+                (uid, scope),
+            ).fetchall()
         if not cats:
-            await update.message.reply_text(t["no_data"]); return
+            await update.message.reply_text(t["no_data"], reply_markup=keyboard_for(lang))
+            return
         fig, ax = plt.subplots(figsize=(6, 3.5))
         ax.barh([c[0] for c in cats], [c[1] for c in cats])
         plt.tight_layout()
         buf = io.BytesIO()
         plt.savefig(buf, format="png", dpi=140)
-        plt.close(fig); buf.seek(0)
+        plt.close(fig)
+        buf.seek(0)
         await update.message.reply_photo(buf)
         return
 
@@ -453,34 +531,52 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     parts = txt.split()
     try:
         if mode == "exp" and len(parts) >= 2:
-            amt = float(parts[0]); cat = parts[1]
+            amt = float(parts[0].replace(",", "."))
+            cat = parts[1]
             ch = parts[2].lower() if len(parts) > 2 and parts[2].lower() in {"card", "cash"} else "card"
             save_tx(uid, scope, "expense", amt, cat, ch, " ".join(parts[2:]), ccy)
             context.user_data["mode"] = None
-            await update.message.reply_text(t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat), parse_mode="HTML"); return
+            await update.message.reply_text(
+                t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat),
+                parse_mode="HTML",
+                reply_markup=keyboard_for(lang),
+            )
+            return
         if mode == "inc" and len(parts) >= 1:
-            amt = float(parts[0])
+            amt = float(parts[0].replace(",", "."))
             ch = parts[1].lower() if len(parts) > 1 and parts[1].lower() in {"card", "cash"} else "card"
             save_tx(uid, scope, "income", amt, "income", ch, " ".join(parts[1:]), ccy)
             context.user_data["mode"] = None
-            await update.message.reply_text(t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat="income"), parse_mode="HTML"); return
+            await update.message.reply_text(
+                t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat="income"),
+                parse_mode="HTML",
+                reply_markup=keyboard_for(lang),
+            )
+            return
         if mode == "conv" and len(parts) >= 3:
-            amt = float(parts[0]); src, dst = parts[1].upper(), parts[2].upper()
+            amt = float(parts[0].replace(",", "."))
+            src, dst = parts[1].upper(), parts[2].upper()
             rate = fetch_rates(src)["rates"].get(dst)
             context.user_data["mode"] = None
-            await update.message.reply_text(f"🔄 {amt:,.2f} {src} = <b>{amt*rate:,.2f}</b> {dst}", parse_mode="HTML"); return
+            await update.message.reply_text(
+                f"🔄 {amt:,.2f} {src} = <b>{amt * rate:,.2f}</b> {dst}",
+                parse_mode="HTML",
+                reply_markup=keyboard_for(lang),
+            )
+            return
     except Exception:
         pass
 
     nums = re.findall(r"\d+(?:[.,]\d+)?", txt)
     if nums and txt.replace(".", "").replace(",", "").isdigit():
-        await update.message.reply_text(t["ask_conv"], parse_mode="HTML"); return
-    await update.message.reply_text(t["bad"])
+        await update.message.reply_text(t["ask_conv"], parse_mode="HTML", reply_markup=keyboard_for(lang))
+        return
+    await update.message.reply_text(t["bad"], reply_markup=keyboard_for(lang))
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lang, _, _ = get_profile(update.effective_user.id)
-    await update.message.reply_text(TEXTS[lang]["photo"], parse_mode="HTML")
+    await update.message.reply_text(TEXTS[lang]["photo"], parse_mode="HTML", reply_markup=keyboard_for(lang))
 
 
 async def monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -496,6 +592,13 @@ async def monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             await context.bot.send_message(uid, f"🔔 FX Alert: {ccy} = {cur:,.2f} UZS (>= {target:,.2f})")
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute("UPDATE fx_alerts SET active=0 WHERE id=?", (aid,))
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, NetworkError):
+        logger.warning("Transient network error: %s", context.error)
+        return
+    logger.exception("Unhandled error", exc_info=context.error)
 
 
 def main() -> None:
@@ -522,6 +625,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    app.add_error_handler(error_handler)
     if app.job_queue:
         app.job_queue.run_repeating(monitor_job, interval=3600, first=30)
     app.run_polling(drop_pending_updates=True)
