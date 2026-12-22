@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 DB_PATH = os.getenv("DB_PATH", "finance_global.db")
 FX_API = "https://open.er-api.com/v6/latest/{base}"
+VALID_SCOPES = {"personal", "family", "team", "public"}
 
 TEXTS = {
     "uz": {
@@ -52,11 +53,17 @@ TEXTS = {
         "ask_inc": "Kirim: <code>summa [card|cash] [izoh]</code>\nMisol: <code>1500000 cash maosh</code>",
         "ask_conv": "Konvertatsiya: <code>summa USD UZS</code>\nMisol: <code>200 USD UZS</code>",
         "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
-        "rep": "📊 <b>Hisobot (30 kun, {scope})</b>\nKirim: <b>{inc:,.2f}</b>\nXarajat: <b>{exp:,.2f}</b>\nBalans: <b>{bal:,.2f}</b>",
+        "budget_warn": "⚠️ <b>Limit ogohlantirishi:</b> <code>{cat}</code> bo‘yicha 30 kunlik xarajat <b>{spent:,.2f}</b> / <b>{limit:,.2f}</b> ({pct:.0f}%).",
+        "rep": (
+            "📊 <b>Hisobot (30 kun, {scope})</b>\n"
+            "Kirim: <b>{inc:,.2f}</b> (💳 {inc_card:,.0f} | 💵 {inc_cash:,.0f})\n"
+            "Xarajat: <b>{exp:,.2f}</b> (💳 {exp_card:,.0f} | 💵 {exp_cash:,.0f})\n"
+            "Balans: <b>{bal:,.2f}</b>"
+        ),
         "no_data": "Ma’lumot yo‘q.",
         "undo_ok": "↩️ Oxirgi yozuv o‘chirildi.",
         "undo_no": "O‘chirishga yozuv yo‘q.",
-        "photo": "🖼 Rasm qabul qilindi. Summani kiritish uchun <b>➖ Xarajat</b> yoki <b>➕ Kirim</b> tugmasini bosing.",
+        "photo": "🖼 Rasm qabul qilindi. Xarajat/kirimni <b>➖ Xarajat</b> yoki <b>➕ Kirim</b> orqali kiriting.",
         "bad": "Format tushunarsiz. Namuna bo‘yicha yuboring.",
         "scope_pick": "Konturni tanlang:",
         "lang_pick": "Tilni tanlang:",
@@ -85,11 +92,17 @@ TEXTS = {
         "ask_inc": "Доход: <code>сумма [card|cash] [заметка]</code>\nПример: <code>1500000 cash зарплата</code>",
         "ask_conv": "Конвертация: <code>сумма USD UZS</code>\nПример: <code>200 USD UZS</code>",
         "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
-        "rep": "📊 <b>Отчёт (30 дней, {scope})</b>\nДоходы: <b>{inc:,.2f}</b>\nРасходы: <b>{exp:,.2f}</b>\nБаланс: <b>{bal:,.2f}</b>",
+        "budget_warn": "⚠️ <b>Лимит:</b> по <code>{cat}</code> за 30 дней <b>{spent:,.2f}</b> / <b>{limit:,.2f}</b> ({pct:.0f}%).",
+        "rep": (
+            "📊 <b>Отчёт (30 дней, {scope})</b>\n"
+            "Доходы: <b>{inc:,.2f}</b> (💳 {inc_card:,.0f} | 💵 {inc_cash:,.0f})\n"
+            "Расходы: <b>{exp:,.2f}</b> (💳 {exp_card:,.0f} | 💵 {exp_cash:,.0f})\n"
+            "Баланс: <b>{bal:,.2f}</b>"
+        ),
         "no_data": "Данных пока нет.",
         "undo_ok": "↩️ Последняя запись удалена.",
         "undo_no": "Нет записей для отмены.",
-        "photo": "🖼 Фото получено. Подтвердите расход/доход через <b>➖ Расход</b> или <b>➕ Доход</b>.",
+        "photo": "🖼 Фото получено. Подтвердите через <b>➖ Расход</b> или <b>➕ Доход</b>.",
         "bad": "Неверный формат. Проверьте пример.",
         "scope_pick": "Выберите контур:",
         "lang_pick": "Выберите язык:",
@@ -118,7 +131,13 @@ TEXTS = {
         "ask_inc": "Income: <code>amount [card|cash] [note]</code>\nExample: <code>1500000 cash salary</code>",
         "ask_conv": "Convert: <code>amount USD UZS</code>\nExample: <code>200 USD UZS</code>",
         "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
-        "rep": "📊 <b>Report (30d, {scope})</b>\nIncome: <b>{inc:,.2f}</b>\nExpense: <b>{exp:,.2f}</b>\nBalance: <b>{bal:,.2f}</b>",
+        "budget_warn": "⚠️ <b>Budget alert:</b> <code>{cat}</code> 30d spend is <b>{spent:,.2f}</b> / <b>{limit:,.2f}</b> ({pct:.0f}%).",
+        "rep": (
+            "📊 <b>Report (30d, {scope})</b>\n"
+            "Income: <b>{inc:,.2f}</b> (💳 {inc_card:,.0f} | 💵 {inc_cash:,.0f})\n"
+            "Expense: <b>{exp:,.2f}</b> (💳 {exp_card:,.0f} | 💵 {exp_cash:,.0f})\n"
+            "Balance: <b>{bal:,.2f}</b>"
+        ),
         "no_data": "No records yet.",
         "undo_ok": "↩️ Last entry deleted.",
         "undo_no": "Nothing to undo.",
@@ -184,6 +203,11 @@ def init_db() -> None:
                 title TEXT NOT NULL,
                 amount REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS fx_cache (
+                base_ccy TEXT PRIMARY KEY,
+                rates_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -197,7 +221,8 @@ def get_profile(uid: int) -> tuple[str, str, str]:
             conn.execute("INSERT INTO profiles (user_id) VALUES (?)", (uid,))
             return "uz", "personal", "UZS"
         lang = row[0] if row[0] in TEXTS else "uz"
-        return lang, row[1] or "personal", row[2] or "UZS"
+        scope = row[1] if row[1] in VALID_SCOPES else "personal"
+        return lang, scope, row[2] or "UZS"
 
 
 def keyboard_for(lang: str) -> ReplyKeyboardMarkup:
@@ -215,18 +240,61 @@ def keyboard_for(lang: str) -> ReplyKeyboardMarkup:
 
 
 def fetch_rates(base: str) -> dict:
-    url = FX_API.format(base=base.upper())
-    with urllib.request.urlopen(url, timeout=12) as resp:
-        return json.loads(resp.read().decode())
+    base = base.upper()
+    try:
+        url = FX_API.format(base=base)
+        with urllib.request.urlopen(url, timeout=12) as resp:
+            data = json.loads(resp.read().decode())
+        rates = data.get("rates")
+        if rates:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    "INSERT INTO fx_cache (base_ccy, rates_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(base_ccy) DO UPDATE SET rates_json=excluded.rates_json, updated_at=excluded.updated_at",
+                    (base, json.dumps(rates), datetime.now(timezone.utc).isoformat()),
+                )
+            return data
+    except Exception as exc:
+        logger.warning("FX API fallback for %s: %s", base, exc)
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT rates_json FROM fx_cache WHERE base_ccy = ?", (base,)).fetchone()
+    if row:
+        return {"rates": json.loads(row[0])}
+    return {"rates": {}}
 
 
-def save_tx(uid: int, scope: str, kind: str, amt: float, cat: str, channel: str, note: str, ccy: str) -> None:
+def save_tx(uid: int, scope: str, kind: str, amt: float, cat: str, channel: str, note: str, ccy: str) -> str | None:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    cat_norm = cat.lower()
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO ledger (user_id, scope, kind, channel, amount, ccy, category, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (uid, scope, kind, channel, amt, ccy, cat.lower(), note, now_str),
+            (uid, scope, kind, channel, amt, ccy, cat_norm, note, now_str),
         )
+        if kind == "expense":
+            row = conn.execute(
+                "SELECT monthly_limit FROM budgets WHERE user_id=? AND scope=? AND category=?",
+                (uid, scope, cat_norm),
+            ).fetchone()
+            if row and row[0] > 0:
+                spent = conn.execute(
+                    "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND category=? AND created_at>=?",
+                    (uid, scope, cat_norm, since),
+                ).fetchone()[0]
+                pct = (spent / row[0]) * 100.0
+                if pct >= 80.0:
+                    lang, _, _ = get_profile(uid)
+                    return TEXTS[lang]["budget_warn"].format(cat=cat_norm, spent=spent, limit=row[0], pct=pct)
+    return None
+
+
+def parse_amount(raw: str) -> float | None:
+    try:
+        val = float(raw.replace(",", "."))
+        return val if val > 0 else None
+    except ValueError:
+        return None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -255,7 +323,7 @@ async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def scope_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     lang, _, _ = get_profile(uid)
-    if context.args and context.args[0].lower() in {"personal", "family", "team", "public"}:
+    if context.args and context.args[0].lower() in VALID_SCOPES:
         sc = context.args[0].lower()
         with sqlite3.connect(DB_PATH) as conn:
             conn.execute(
@@ -286,15 +354,15 @@ async def cb_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "INSERT INTO profiles (user_id, lang) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
                 (uid, val),
             )
-            await q.edit_message_text(f"Lang -> {val.upper()}")
             lang, scope, ccy = get_profile(uid)
+            await q.edit_message_text(f"Lang -> {val.upper()}")
             await context.bot.send_message(
                 q.message.chat_id,
                 TEXTS[lang]["welcome"].format(scope=scope, ccy=ccy),
                 parse_mode="HTML",
                 reply_markup=keyboard_for(lang),
             )
-        elif kind == "scope" and val in {"personal", "family", "team", "public"}:
+        elif kind == "scope" and val in VALID_SCOPES:
             conn.execute(
                 "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
                 (uid, val),
@@ -315,19 +383,18 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 2:
         await update.message.reply_text(TEXTS[lang]["ask_exp"], parse_mode="HTML")
         return
-    try:
-        amt = float(args[0].replace(",", "."))
-    except ValueError:
+    amt = parse_amount(args[0])
+    if not amt:
         await update.message.reply_text(TEXTS[lang]["bad"])
         return
     cat = args[1]
     ch = args[2].lower() if len(args) > 2 and args[2].lower() in {"card", "cash"} else "card"
     note = " ".join(args[3:] if ch in args[2:3] else args[2:])
-    save_tx(uid, scope, "expense", amt, cat, ch, note, ccy)
-    await update.message.reply_text(
-        TEXTS[lang]["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat),
-        parse_mode="HTML",
-    )
+    warn = save_tx(uid, scope, "expense", amt, cat, ch, note, ccy)
+    msg = TEXTS[lang]["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat)
+    if warn:
+        msg += "\n" + warn
+    await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard_for(lang))
 
 
 async def income_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -337,9 +404,8 @@ async def income_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not args:
         await update.message.reply_text(TEXTS[lang]["ask_inc"], parse_mode="HTML")
         return
-    try:
-        amt = float(args[0].replace(",", "."))
-    except ValueError:
+    amt = parse_amount(args[0])
+    if not amt:
         await update.message.reply_text(TEXTS[lang]["bad"])
         return
     ch = args[1].lower() if len(args) > 1 and args[1].lower() in {"card", "cash"} else "card"
@@ -348,6 +414,7 @@ async def income_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(
         TEXTS[lang]["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat="income"),
         parse_mode="HTML",
+        reply_markup=keyboard_for(lang),
     )
 
 
@@ -366,9 +433,8 @@ async def conv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 3:
         await update.message.reply_text("/conv 200 USD UZS")
         return
-    try:
-        amt = float(args[0].replace(",", "."))
-    except ValueError:
+    amt = parse_amount(args[0])
+    if not amt:
         await update.message.reply_text("/conv 200 USD UZS")
         return
     src, dst = args[1].upper(), args[2].upper()
@@ -383,7 +449,11 @@ async def alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args or len(context.args) < 2:
         await update.message.reply_text("/alert USD 13000")
         return
-    ccy, target = context.args[0].upper(), float(context.args[1].replace(",", "."))
+    ccy = context.args[0].upper()
+    target = parse_amount(context.args[1])
+    if not target:
+        await update.message.reply_text("/alert USD 13000")
+        return
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)",
@@ -398,10 +468,15 @@ async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args or len(context.args) < 2:
         await update.message.reply_text("/limit food 1500000")
         return
-    cat, lim = context.args[0].lower(), float(context.args[1].replace(",", "."))
+    cat = context.args[0].lower()
+    lim = parse_amount(context.args[1])
+    if not lim:
+        await update.message.reply_text("/limit food 1500000")
+        return
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO budgets (user_id, scope, category, monthly_limit) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, scope, category) DO UPDATE SET monthly_limit=excluded.monthly_limit",
+            "INSERT INTO budgets (user_id, scope, category, monthly_limit) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id, scope, category) DO UPDATE SET monthly_limit=excluded.monthly_limit",
             (uid, scope, cat, lim),
         )
     await update.message.reply_text(f"Budget [{scope}] {cat} = {lim:,.2f}")
@@ -413,7 +488,11 @@ async def debt_goal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not context.args or len(context.args) < 2:
         await update.message.reply_text("/debt Ali 500000 yoki /goal Uy 200000000")
         return
-    title, amt = context.args[0], float(context.args[1].replace(",", "."))
+    title = context.args[0]
+    amt = parse_amount(context.args[1])
+    if not amt:
+        await update.message.reply_text("/debt Ali 500000 yoki /goal Uy 200000000")
+        return
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("INSERT INTO items (user_id, kind, title, amount) VALUES (?, ?, ?, ?)", (uid, kind, title, amt))
     await update.message.reply_text(f"Saved {kind}: {title} = {amt:,.2f}")
@@ -431,13 +510,38 @@ async def send_report(update: Update, uid: int) -> None:
             "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=?",
             (uid, scope, since),
         ).fetchone()[0]
+        inc_card = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='income' AND channel='card' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
+        inc_cash = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='income' AND channel='cash' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
+        exp_card = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND channel='card' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
+        exp_cash = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND channel='cash' AND created_at>=?",
+            (uid, scope, since),
+        ).fetchone()[0]
         cats = conn.execute(
             "SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=? GROUP BY category ORDER BY SUM(amount) DESC",
             (uid, scope, since),
         ).fetchall()
-    msg = TEXTS[lang]["rep"].format(scope=scope, inc=inc, exp=exp, bal=inc - exp)
-    if cats:
-        msg += "\n" + "\n".join(f"• {c}: <b>{v:,.2f}</b>" for c, v in cats)
+    msg = TEXTS[lang]["rep"].format(
+        scope=scope,
+        inc=inc,
+        inc_card=inc_card,
+        inc_cash=inc_cash,
+        exp=exp,
+        exp_card=exp_card,
+        exp_cash=exp_cash,
+        bal=inc - exp,
+    )
+    if cats and exp > 0:
+        msg += "\n" + "\n".join(f"• {c}: <b>{v:,.2f}</b> ({v / exp * 100:.0f}%)" for c, v in cats)
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard_for(lang))
 
 
@@ -511,14 +615,24 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         with sqlite3.connect(DB_PATH) as conn:
             cats = conn.execute(
-                "SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' GROUP BY category",
+                "SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' GROUP BY category ORDER BY SUM(amount) DESC",
                 (uid, scope),
             ).fetchall()
-        if not cats:
+            totals = conn.execute(
+                "SELECT kind, COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? GROUP BY kind",
+                (uid, scope),
+            ).fetchall()
+        if not cats and not totals:
             await update.message.reply_text(t["no_data"], reply_markup=keyboard_for(lang))
             return
-        fig, ax = plt.subplots(figsize=(6, 3.5))
-        ax.barh([c[0] for c in cats], [c[1] for c in cats])
+        fig, ax = plt.subplots(figsize=(6.5, 3.8))
+        if cats:
+            ax.barh([c[0] for c in cats], [c[1] for c in cats])
+            ax.set_title(f"Expenses ({scope})")
+        else:
+            t_map = dict(totals)
+            ax.bar(["Income", "Expense"], [t_map.get("income", 0.0), t_map.get("expense", 0.0)])
+            ax.set_title(f"Cashflow ({scope})")
         plt.tight_layout()
         buf = io.BytesIO()
         plt.savefig(buf, format="png", dpi=140)
@@ -529,21 +643,21 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     mode = context.user_data.get("mode")
     parts = txt.split()
-    try:
-        if mode == "exp" and len(parts) >= 2:
-            amt = float(parts[0].replace(",", "."))
+    if mode == "exp" and len(parts) >= 2:
+        amt = parse_amount(parts[0])
+        if amt:
             cat = parts[1]
             ch = parts[2].lower() if len(parts) > 2 and parts[2].lower() in {"card", "cash"} else "card"
-            save_tx(uid, scope, "expense", amt, cat, ch, " ".join(parts[2:]), ccy)
+            warn = save_tx(uid, scope, "expense", amt, cat, ch, " ".join(parts[2:]), ccy)
             context.user_data["mode"] = None
-            await update.message.reply_text(
-                t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat),
-                parse_mode="HTML",
-                reply_markup=keyboard_for(lang),
-            )
+            msg = t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat)
+            if warn:
+                msg += "\n" + warn
+            await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard_for(lang))
             return
-        if mode == "inc" and len(parts) >= 1:
-            amt = float(parts[0].replace(",", "."))
+    if mode == "inc" and len(parts) >= 1:
+        amt = parse_amount(parts[0])
+        if amt:
             ch = parts[1].lower() if len(parts) > 1 and parts[1].lower() in {"card", "cash"} else "card"
             save_tx(uid, scope, "income", amt, "income", ch, " ".join(parts[1:]), ccy)
             context.user_data["mode"] = None
@@ -553,22 +667,21 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 reply_markup=keyboard_for(lang),
             )
             return
-        if mode == "conv" and len(parts) >= 3:
-            amt = float(parts[0].replace(",", "."))
+    if mode == "conv" and len(parts) >= 3:
+        amt = parse_amount(parts[0])
+        if amt:
             src, dst = parts[1].upper(), parts[2].upper()
             rate = fetch_rates(src)["rates"].get(dst)
             context.user_data["mode"] = None
-            await update.message.reply_text(
-                f"🔄 {amt:,.2f} {src} = <b>{amt * rate:,.2f}</b> {dst}",
-                parse_mode="HTML",
-                reply_markup=keyboard_for(lang),
-            )
-            return
-    except Exception:
-        pass
+            if rate is not None:
+                await update.message.reply_text(
+                    f"🔄 {amt:,.2f} {src} = <b>{amt * rate:,.2f}</b> {dst}",
+                    parse_mode="HTML",
+                    reply_markup=keyboard_for(lang),
+                )
+                return
 
-    nums = re.findall(r"\d+(?:[.,]\d+)?", txt)
-    if nums and txt.replace(".", "").replace(",", "").isdigit():
+    if re.fullmatch(r"\d+(?:[.,]\d+)?", txt):
         await update.message.reply_text(t["ask_conv"], parse_mode="HTML", reply_markup=keyboard_for(lang))
         return
     await update.message.reply_text(t["bad"], reply_markup=keyboard_for(lang))
