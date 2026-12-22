@@ -1,8 +1,11 @@
+import csv
+import io
 import json
 import os
+import re
 import sqlite3
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -16,30 +19,105 @@ from telegram.ext import (
 DB_PATH = os.getenv("DB_PATH", "finance_global.db")
 FX_API = "https://open.er-api.com/v6/latest/{base}"
 
-I18N = {
+TEXTS = {
     "uz": {
-        "start": "🌍 <b>Global Finance OS</b>\nKontur: <b>{scope}</b> | Valyuta: <b>{ccy}</b>\nBuyruqlar: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
-        "menu": [["➖ Xarajat", "➕ Kirim"], ["💱 Kurs/Conv", "📊 Hisobot"], ["🏛 Kontur", "🌐 Til"]],
-        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
-        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
-        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
-        "photo": "🖼 Rasm qabul qilindi. OCR/Gemini Vision ulanganda chek/karta/naqd summasi avtomatik ajratiladi.",
+        "welcome": (
+            "🌍 <b>Global Finance OS</b>\n"
+            "Kontur: <b>{scope}</b> | Valyuta: <b>{ccy}</b>\n\n"
+            "• <code>/add 45000 food card tushlik</code>\n"
+            "• <code>/income 1500000 cash maosh</code>\n"
+            "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
+            "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
+            "• <code>/debt + 500000 Ali</code> | <code>/goal Uy 200000000</code>"
+        ),
+        "btn_exp": "➖ Xarajat",
+        "btn_inc": "➕ Kirim",
+        "btn_rep": "📊 Hisobot",
+        "btn_chart": "📈 Grafik",
+        "btn_fx": "💱 Kurs/Conv",
+        "btn_csv": "📤 CSV",
+        "btn_scope": "🏛 Kontur",
+        "btn_lang": "🌐 Til",
+        "btn_undo": "↩️ Bekor",
+        "btn_debt": "💳 Qarz/Maqsad",
+        "ask_exp": "Xarajat: <code>summa kategoriya [card|cash] [izoh]</code>\nMisol: <code>45000 food card tushlik</code>",
+        "ask_inc": "Kirim: <code>summa [card|cash] [izoh]</code>\nMisol: <code>1500000 cash maosh</code>",
+        "ask_conv": "Konvertatsiya: <code>summa USD UZS</code>\nMisol: <code>200 USD UZS</code>",
+        "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
+        "rep": "📊 <b>Hisobot (30 kun, {scope})</b>\nKirim: <b>{inc:,.2f}</b>\nXarajat: <b>{exp:,.2f}</b>\nBalans: <b>{bal:,.2f}</b>",
+        "no_data": "Ma’lumot yo‘q.",
+        "undo_ok": "↩️ Oxirgi yozuv o‘chirildi.",
+        "undo_no": "O‘chirishga yozuv yo‘q.",
+        "photo": "🖼 Rasm qabul qilindi. Agar matn/summa ko‘rinsa, pastdagi <b>➖ Xarajat</b> yoki <b>➕ Kirim</b> orqali tasdiqlang.",
+        "bad": "Format tushunarsiz. Namuna bo‘yicha yuboring.",
+        "scope_pick": "Konturni tanlang:",
+        "lang_pick": "Tilni tanlang:",
     },
     "ru": {
-        "start": "🌍 <b>Global Finance OS</b>\nКонтур: <b>{scope}</b> | Валюта: <b>{ccy}</b>\nКоманды: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
-        "menu": [["➖ Расход", "➕ Доход"], ["💱 Курс/Conv", "📊 Отчёт"], ["🏛 Контур", "🌐 Язык"]],
-        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
-        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
-        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
-        "photo": "🖼 Фото получено. После подключения OCR/Gemini Vision чек и канал (карта/нал) распознаются автоматически.",
+        "welcome": (
+            "🌍 <b>Global Finance OS</b>\n"
+            "Контур: <b>{scope}</b> | Валюта: <b>{ccy}</b>\n\n"
+            "• <code>/add 45000 food card обед</code>\n"
+            "• <code>/income 1500000 cash зарплата</code>\n"
+            "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
+            "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
+            "• <code>/debt + 500000 Али</code> | <code>/goal Дом 200000000</code>"
+        ),
+        "btn_exp": "➖ Расход",
+        "btn_inc": "➕ Доход",
+        "btn_rep": "📊 Отчёт",
+        "btn_chart": "📈 График",
+        "btn_fx": "💱 Курс/Conv",
+        "btn_csv": "📤 CSV",
+        "btn_scope": "🏛 Контур",
+        "btn_lang": "🌐 Язык",
+        "btn_undo": "↩️ Отмена",
+        "btn_debt": "💳 Долг/Цель",
+        "ask_exp": "Расход: <code>сумма категория [card|cash] [заметка]</code>\nПример: <code>45000 food card обед</code>",
+        "ask_inc": "Доход: <code>сумма [card|cash] [заметка]</code>\nПример: <code>1500000 cash зарплата</code>",
+        "ask_conv": "Конвертация: <code>сумма USD UZS</code>\nПример: <code>200 USD UZS</code>",
+        "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
+        "rep": "📊 <b>Отчёт (30 дней, {scope})</b>\nДоходы: <b>{inc:,.2f}</b>\nРасходы: <b>{exp:,.2f}</b>\nБаланс: <b>{bal:,.2f}</b>",
+        "no_data": "Данных пока нет.",
+        "undo_ok": "↩️ Последняя запись удалена.",
+        "undo_no": "Нет записей для отмены.",
+        "photo": "🖼 Фото получено. Подтвердите расход/доход через <b>➖ Расход</b> или <b>➕ Доход</b>.",
+        "bad": "Неверный формат. Проверьте пример.",
+        "scope_pick": "Выберите контур:",
+        "lang_pick": "Выберите язык:",
     },
     "en": {
-        "start": "🌍 <b>Global Finance OS</b>\nScope: <b>{scope}</b> | Base: <b>{ccy}</b>\nCommands: /fx USD UZS, /conv 100 USD UZS, /alert USD 13000, /scope family, /lang",
-        "menu": [["➖ Expense", "➕ Income"], ["💱 FX/Conv", "📊 Report"], ["🏛 Scope", "🌐 Lang"]],
-        "saved": "✅ {channel} | {amount:,.2f} {ccy} ({cat})",
-        "fx": "📈 1 {base} = <b>{rate:,.4f}</b> {quote} ({ts})",
-        "conv": "🔄 {amt:,.2f} {src} = <b>{res:,.2f}</b> {dst}",
-        "photo": "🖼 Image received. With OCR/Gemini Vision enabled, receipts, cards, and cash are parsed automatically.",
+        "welcome": (
+            "🌍 <b>Global Finance OS</b>\n"
+            "Scope: <b>{scope}</b> | Base: <b>{ccy}</b>\n\n"
+            "• <code>/add 45000 food card lunch</code>\n"
+            "• <code>/income 1500000 cash salary</code>\n"
+            "• <code>/fx USD UZS</code> | <code>/conv 200 USD UZS</code>\n"
+            "• <code>/alert USD 13000</code> | <code>/limit food 1500000</code>\n"
+            "• <code>/debt + 500000 Ali</code> | <code>/goal House 200000000</code>"
+        ),
+        "btn_exp": "➖ Expense",
+        "btn_inc": "➕ Income",
+        "btn_rep": "📊 Report",
+        "btn_chart": "📈 Chart",
+        "btn_fx": "💱 FX/Conv",
+        "btn_csv": "📤 CSV",
+        "btn_scope": "🏛 Scope",
+        "btn_lang": "🌐 Lang",
+        "btn_undo": "↩️ Undo",
+        "btn_debt": "💳 Debt/Goal",
+        "ask_exp": "Expense: <code>amount category [card|cash] [note]</code>\nExample: <code>45000 food card lunch</code>",
+        "ask_inc": "Income: <code>amount [card|cash] [note]</code>\nExample: <code>1500000 cash salary</code>",
+        "ask_conv": "Convert: <code>amount USD UZS</code>\nExample: <code>200 USD UZS</code>",
+        "saved": "✅ [{scope} | {channel}] <b>{amt:,.2f} {ccy}</b> ({cat})",
+        "rep": "📊 <b>Report (30d, {scope})</b>\nIncome: <b>{inc:,.2f}</b>\nExpense: <b>{exp:,.2f}</b>\nBalance: <b>{bal:,.2f}</b>",
+        "no_data": "No records yet.",
+        "undo_ok": "↩️ Last entry deleted.",
+        "undo_no": "Nothing to undo.",
+        "photo": "🖼 Image received. Log via <b>➖ Expense</b> or <b>➕ Income</b>.",
+        "bad": "Invalid format. Check the example.",
+        "scope_pick": "Choose scope:",
+        "lang_pick": "Choose language:",
     },
 }
 
@@ -59,12 +137,19 @@ def init_db() -> None:
                 user_id INTEGER NOT NULL,
                 scope TEXT NOT NULL,
                 kind TEXT NOT NULL,
-                channel TEXT NOT NULL,
+                channel TEXT DEFAULT 'card',
                 amount REAL NOT NULL,
-                ccy TEXT NOT NULL,
+                ccy TEXT DEFAULT 'UZS',
                 category TEXT NOT NULL,
                 note TEXT DEFAULT '',
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS budgets (
+                user_id INTEGER NOT NULL,
+                scope TEXT NOT NULL,
+                category TEXT NOT NULL,
+                monthly_limit REAL NOT NULL,
+                PRIMARY KEY (user_id, scope, category)
             );
             CREATE TABLE IF NOT EXISTS fx_alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +157,13 @@ def init_db() -> None:
                 ccy TEXT NOT NULL,
                 target_uzs REAL NOT NULL,
                 active INTEGER DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                amount REAL NOT NULL
             );
             """
         )
@@ -85,93 +177,161 @@ def get_profile(uid: int) -> tuple[str, str, str]:
         if not row:
             conn.execute("INSERT INTO profiles (user_id) VALUES (?)", (uid,))
             return "uz", "personal", "UZS"
-        return row
+        return row[0] if row[0] in TEXTS else "uz", row[1], row[2]
+
+
+def keyboard_for(lang: str) -> ReplyKeyboardMarkup:
+    t = TEXTS[lang]
+    return ReplyKeyboardMarkup(
+        [
+            [t["btn_exp"], t["btn_inc"]],
+            [t["btn_rep"], t["btn_chart"]],
+            [t["btn_fx"], t["btn_csv"]],
+            [t["btn_debt"], t["btn_undo"]],
+            [t["btn_scope"], t["btn_lang"]],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def fetch_rates(base: str) -> dict:
     url = FX_API.format(base=base.upper())
-    with urllib.request.urlopen(url, timeout=10) as resp:
+    with urllib.request.urlopen(url, timeout=12) as resp:
         return json.loads(resp.read().decode())
+
+
+def save_tx(uid: int, scope: str, kind: str, amt: float, cat: str, channel: str, note: str, ccy: str) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO ledger (user_id, scope, kind, channel, amount, ccy, category, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, scope, kind, channel, amt, ccy, cat.lower(), note),
+        )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     lang, scope, ccy = get_profile(uid)
-    kb = ReplyKeyboardMarkup(I18N[lang]["menu"], resize_keyboard=True)
     await update.message.reply_text(
-        I18N[lang]["start"].format(scope=scope, ccy=ccy), parse_mode="HTML", reply_markup=kb
+        TEXTS[lang]["welcome"].format(scope=scope, ccy=ccy),
+        parse_mode="HTML",
+        reply_markup=keyboard_for(lang),
     )
 
 
 async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, _, _ = get_profile(uid)
     kb = InlineKeyboardMarkup(
         [[
-            InlineKeyboardButton("UZ", callback_data="set_lang:uz"),
-            InlineKeyboardButton("RU", callback_data="set_lang:ru"),
-            InlineKeyboardButton("EN", callback_data="set_lang:en"),
+            InlineKeyboardButton("🇺🇿 UZ", callback_data="lang:uz"),
+            InlineKeyboardButton("🇷🇺 RU", callback_data="lang:ru"),
+            InlineKeyboardButton("🇬🇧 EN", callback_data="lang:en"),
         ]]
     )
-    await update.message.reply_text("Language / Язык / Til:", reply_markup=kb)
-
-
-async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await q.answer()
-    code = q.data.split(":")[1]
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT INTO profiles (user_id, lang) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
-            (q.from_user.id, code),
-        )
-    await q.edit_message_text(f"OK: {code.upper()}")
+    await update.message.reply_text(TEXTS[lang]["lang_pick"], reply_markup=kb)
 
 
 async def scope_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not context.args:
-        await update.message.reply_text("personal | family | team | public")
-        return
-    scope = context.args[0].lower()
-    if scope not in {"personal", "family", "team", "public"}:
-        return
     uid = update.effective_user.id
+    lang, _, _ = get_profile(uid)
+    if context.args and context.args[0].lower() in {"personal", "family", "team", "public"}:
+        sc = context.args[0].lower()
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
+                (uid, sc),
+            )
+        await update.message.reply_text(f"Scope -> {sc}")
+        return
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("Personal", callback_data="scope:personal"),
+            InlineKeyboardButton("Family", callback_data="scope:family"),
+            InlineKeyboardButton("Team", callback_data="scope:team"),
+            InlineKeyboardButton("Public", callback_data="scope:public"),
+        ]]
+    )
+    await update.message.reply_text(TEXTS[lang]["scope_pick"], reply_markup=kb)
+
+
+async def cb_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    kind, val = q.data.split(":", 1)
+    uid = q.from_user.id
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
-            (uid, scope),
-        )
-    await update.message.reply_text(f"Scope -> {scope}")
+        if kind == "lang" and val in TEXTS:
+            conn.execute(
+                "INSERT INTO profiles (user_id, lang) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
+                (uid, val),
+            )
+            await q.edit_message_text(f"Lang -> {val.upper()}")
+            lang, scope, ccy = get_profile(uid)
+            await context.bot.send_message(
+                q.message.chat_id,
+                TEXTS[lang]["welcome"].format(scope=scope, ccy=ccy),
+                parse_mode="HTML",
+                reply_markup=keyboard_for(lang),
+            )
+        elif kind == "scope":
+            conn.execute(
+                "INSERT INTO profiles (user_id, scope) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET scope=excluded.scope",
+                (uid, val),
+            )
+            await q.edit_message_text(f"Scope -> {val}")
+
+
+async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, scope, ccy = get_profile(uid)
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(TEXTS[lang]["ask_exp"], parse_mode="HTML")
+        return
+    amt = float(args[0])
+    cat = args[1]
+    ch = args[2].lower() if len(args) > 2 and args[2].lower() in {"card", "cash"} else "card"
+    note = " ".join(args[3:] if ch in args[2:3] else args[2:])
+    save_tx(uid, scope, "expense", amt, cat, ch, note, ccy)
+    await update.message.reply_text(
+        TEXTS[lang]["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat),
+        parse_mode="HTML",
+    )
+
+
+async def income_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, scope, ccy = get_profile(uid)
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(TEXTS[lang]["ask_inc"], parse_mode="HTML")
+        return
+    amt = float(args[0])
+    ch = args[1].lower() if len(args) > 1 and args[1].lower() in {"card", "cash"} else "card"
+    note = " ".join(args[2:] if ch in args[1:2] else args[1:])
+    save_tx(uid, scope, "income", amt, "income", ch, note, ccy)
+    await update.message.reply_text(
+        TEXTS[lang]["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat="income"),
+        parse_mode="HTML",
+    )
 
 
 async def fx_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    lang, _, _ = get_profile(uid)
     base = (context.args[0] if context.args else "USD").upper()
     quote = (context.args[1] if len(context.args) > 1 else "UZS").upper()
-    data = fetch_rates(base)
-    rate = data["rates"].get(quote)
-    if rate is None:
-        await update.message.reply_text("Currency not found.")
-        return
-    ts = datetime.utcfromtimestamp(data.get("time_last_update_unix", 0)).strftime("%Y-%m-%d %H:%M")
-    await update.message.reply_text(
-        I18N[lang]["fx"].format(base=base, quote=quote, rate=rate, ts=ts), parse_mode="HTML"
-    )
+    rate = fetch_rates(base)["rates"].get(quote)
+    await update.message.reply_text(f"1 {base} = <b>{rate:,.4f}</b> {quote}", parse_mode="HTML")
 
 
 async def conv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    lang, _, _ = get_profile(uid)
-    if len(context.args) < 3:
-        await update.message.reply_text("/conv 100 USD UZS")
+    args = context.args or []
+    if len(args) < 3:
+        await update.message.reply_text("/conv 200 USD UZS")
         return
-    amt = float(context.args[0])
-    src, dst = context.args[1].upper(), context.args[2].upper()
+    amt = float(args[0])
+    src, dst = args[1].upper(), args[2].upper()
     rate = fetch_rates(src)["rates"].get(dst)
-    if rate is None:
-        return
-    await update.message.reply_text(
-        I18N[lang]["conv"].format(amt=amt, src=src, dst=dst, res=amt * rate), parse_mode="HTML"
-    )
+    await update.message.reply_text(f"🔄 {amt:,.2f} {src} = <b>{amt*rate:,.2f}</b> {dst}", parse_mode="HTML")
 
 
 async def alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -180,53 +340,191 @@ async def alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     ccy, target = context.args[0].upper(), float(context.args[1])
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)", (update.effective_user.id, ccy, target))
+    await update.message.reply_text(f"Alert: {ccy} >= {target:,.2f} UZS")
+
+
+async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    _, scope, _ = get_profile(uid)
+    if len(context.args) < 2:
+        await update.message.reply_text("/limit food 1500000")
+        return
+    cat, lim = context.args[0].lower(), float(context.args[1])
+    with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO fx_alerts (user_id, ccy, target_uzs) VALUES (?, ?, ?)",
-            (update.effective_user.id, ccy, target),
+            "INSERT INTO budgets (user_id, scope, category, monthly_limit) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, scope, category) DO UPDATE SET monthly_limit=excluded.monthly_limit",
+            (uid, scope, cat, lim),
         )
-    await update.message.reply_text(f"Alert saved: {ccy} >= {target:,.2f} UZS")
+    await update.message.reply_text(f"Budget [{scope}] {cat} = {lim:,.2f}")
+
+
+async def debt_goal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    kind = "debt" if update.message.text.startswith("/debt") else "goal"
+    if len(context.args) < 2:
+        await update.message.reply_text("/debt Ali 500000 yoki /goal Uy 200000000")
+        return
+    title, amt = context.args[0], float(context.args[1])
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT INTO items (user_id, kind, title, amount) VALUES (?, ?, ?, ?)", (uid, kind, title, amt))
+    await update.message.reply_text(f"Saved {kind}: {title} = {amt:,.2f}")
+
+
+async def send_report(update: Update, uid: int) -> None:
+    lang, scope, _ = get_profile(uid)
+    since = (datetime.utcnow() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        inc = conn.execute("SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='income' AND created_at>=?", (uid, scope, since)).fetchone()[0]
+        exp = conn.execute("SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=?", (uid, scope, since)).fetchone()[0]
+        cats = conn.execute("SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' AND created_at>=? GROUP BY category ORDER BY SUM(amount) DESC", (uid, scope, since)).fetchall()
+    msg = TEXTS[lang]["rep"].format(scope=scope, inc=inc, exp=exp, bal=inc - exp)
+    if cats:
+        msg += "\n" + "\n".join(f"• {c}: <b>{v:,.2f}</b>" for c, v in cats)
+    await update.message.reply_text(msg, parse_mode="HTML")
+
+
+async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send_report(update, update.effective_user.id)
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    lang, scope, ccy = get_profile(uid)
+    t = TEXTS[lang]
+    txt = (update.message.text or "").strip()
+
+    if txt == t["btn_lang"]:
+        await lang_cmd(update, context); return
+    if txt == t["btn_scope"]:
+        await scope_cmd(update, context); return
+    if txt == t["btn_rep"]:
+        await send_report(update, uid); return
+    if txt == t["btn_fx"]:
+        await update.message.reply_text(t["ask_conv"], parse_mode="HTML"); context.user_data["mode"] = "conv"; return
+    if txt == t["btn_exp"]:
+        await update.message.reply_text(t["ask_exp"], parse_mode="HTML"); context.user_data["mode"] = "exp"; return
+    if txt == t["btn_inc"]:
+        await update.message.reply_text(t["ask_inc"], parse_mode="HTML"); context.user_data["mode"] = "inc"; return
+    if txt == t["btn_undo"]:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute("SELECT id FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+            if row:
+                conn.execute("DELETE FROM ledger WHERE id=?", (row[0],))
+                await update.message.reply_text(t["undo_ok"])
+            else:
+                await update.message.reply_text(t["undo_no"])
+        return
+    if txt == t["btn_csv"]:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute("SELECT id,scope,kind,channel,amount,ccy,category,note,created_at FROM ledger WHERE user_id=? ORDER BY id DESC", (uid,)).fetchall()
+        sio = io.StringIO()
+        w = csv.writer(sio)
+        w.writerow(["id", "scope", "kind", "channel", "amount", "ccy", "category", "note", "created_at"])
+        w.writerows(rows)
+        bio = io.BytesIO(sio.getvalue().encode("utf-8-sig"))
+        bio.name = "finance_os.csv"
+        await update.message.reply_document(bio)
+        return
+    if txt == t["btn_debt"]:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute("SELECT kind, title, amount FROM items WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+        await update.message.reply_text("\n".join(f"• [{k}] {title}: {amt:,.2f}" for k, title, amt in rows) or t["no_data"])
+        return
+    if txt == t["btn_chart"]:
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            await update.message.reply_text("pip install matplotlib"); return
+        with sqlite3.connect(DB_PATH) as conn:
+            cats = conn.execute("SELECT category, SUM(amount) FROM ledger WHERE user_id=? AND scope=? AND kind='expense' GROUP BY category", (uid, scope)).fetchall()
+        if not cats:
+            await update.message.reply_text(t["no_data"]); return
+        fig, ax = plt.subplots(figsize=(6, 3.5))
+        ax.barh([c[0] for c in cats], [c[1] for c in cats])
+        plt.tight_layout()
+        buf = io.BytesIO()
+        plt.savefig(buf, format="png", dpi=140)
+        plt.close(fig); buf.seek(0)
+        await update.message.reply_photo(buf)
+        return
+
+    mode = context.user_data.get("mode")
+    parts = txt.split()
+    try:
+        if mode == "exp" and len(parts) >= 2:
+            amt = float(parts[0]); cat = parts[1]
+            ch = parts[2].lower() if len(parts) > 2 and parts[2].lower() in {"card", "cash"} else "card"
+            save_tx(uid, scope, "expense", amt, cat, ch, " ".join(parts[2:]), ccy)
+            context.user_data["mode"] = None
+            await update.message.reply_text(t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat=cat), parse_mode="HTML"); return
+        if mode == "inc" and len(parts) >= 1:
+            amt = float(parts[0])
+            ch = parts[1].lower() if len(parts) > 1 and parts[1].lower() in {"card", "cash"} else "card"
+            save_tx(uid, scope, "income", amt, "income", ch, " ".join(parts[1:]), ccy)
+            context.user_data["mode"] = None
+            await update.message.reply_text(t["saved"].format(scope=scope, channel=ch, amt=amt, ccy=ccy, cat="income"), parse_mode="HTML"); return
+        if mode == "conv" and len(parts) >= 3:
+            amt = float(parts[0]); src, dst = parts[1].upper(), parts[2].upper()
+            rate = fetch_rates(src)["rates"].get(dst)
+            context.user_data["mode"] = None
+            await update.message.reply_text(f"🔄 {amt:,.2f} {src} = <b>{amt*rate:,.2f}</b> {dst}", parse_mode="HTML"); return
+    except Exception:
+        pass
+
+    nums = re.findall(r"\d+(?:[.,]\d+)?", txt)
+    if nums and txt.replace(".", "").replace(",", "").isdigit():
+        await update.message.reply_text(t["ask_conv"], parse_mode="HTML"); return
+    await update.message.reply_text(t["bad"])
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lang, _, _ = get_profile(update.effective_user.id)
-    await update.message.reply_text(I18N[lang]["photo"])
+    await update.message.reply_text(TEXTS[lang]["photo"], parse_mode="HTML")
 
 
 async def monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT id, user_id, ccy, target_uzs FROM fx_alerts WHERE active = 1"
-        ).fetchall()
+        rows = conn.execute("SELECT id, user_id, ccy, target_uzs FROM fx_alerts WHERE active=1").fetchall()
     if not rows:
         return
     rates = fetch_rates("USD")["rates"]
+    uzs = rates.get("UZS", 0.0)
     for aid, uid, ccy, target in rows:
-        cur = rates.get(ccy) if ccy != "USD" else 1.0
-        if ccy == "UZS":
-            cur = rates.get("UZS", 0.0)
-        if cur and cur >= target:
-            await context.bot.send_message(uid, f"🔔 FX Alert: {ccy} = {cur:,.2f} (>= {target:,.2f})")
+        cur = uzs if ccy == "USD" else (uzs / rates[ccy] if rates.get(ccy) else 0.0)
+        if cur >= target:
+            await context.bot.send_message(uid, f"🔔 FX Alert: {ccy} = {cur:,.2f} UZS (>= {target:,.2f})")
             with sqlite3.connect(DB_PATH) as conn:
-                conn.execute("UPDATE fx_alerts SET active = 0 WHERE id = ?", (aid,))
+                conn.execute("UPDATE fx_alerts SET active=0 WHERE id=?", (aid,))
 
 
 def main() -> None:
     token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise RuntimeError("Set BOT_TOKEN")
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN")
     init_db()
-    app = ApplicationBuilder().token(token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("lang", lang_cmd))
-    app.add_handler(CallbackQueryHandler(cb_lang, pattern="^set_lang:"))
-    app.add_handler(CommandHandler("scope", scope_cmd))
-    app.add_handler(CommandHandler("fx", fx_cmd))
-    app.add_handler(CommandHandler("conv", conv_cmd))
-    app.add_handler(CommandHandler("alert", alert_cmd))
+    app = (
+        ApplicationBuilder()
+        .token(token)
+        .connect_timeout(30.0)
+        .read_timeout(60.0)
+        .get_updates_connect_timeout(30.0)
+        .get_updates_read_timeout(60.0)
+        .build()
+    )
+    for cmd, fn in [
+        ("start", start), ("lang", lang_cmd), ("scope", scope_cmd),
+        ("add", add_cmd), ("income", income_cmd), ("summary", summary_cmd),
+        ("fx", fx_cmd), ("conv", conv_cmd), ("alert", alert_cmd),
+        ("limit", limit_cmd), ("debt", debt_goal_cmd), ("goal", debt_goal_cmd),
+    ]:
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(CallbackQueryHandler(cb_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_job, interval=3600, first=30)
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
